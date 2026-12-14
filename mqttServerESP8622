@@ -1,0 +1,81 @@
+// Fix for ESP8266 linker error (_times_r) on newer Arduino cores
+extern "C" {
+  struct _reent;
+  int _times_r(struct _reent *r, void *t) { return -1; }
+}
+
+#include <ESP8266WiFi.h>
+#include <string>
+#include <vector>
+
+// Safely expose private members in sMQTTClient without breaking C++ standard headers
+#define private public
+#include "sMQTTBroker.h"
+#undef private
+
+// --- WIFI CONFIGURATION ---
+const char* ssid = "Your_WiFi_SSID";
+const char* password = "Your_WiFi_Password";
+
+// --- MQTT AUTHENTICATION ---
+const char* mqttUser = "meshdev";
+const char* mqttPass = "large4cats";
+
+class MeshtasticBroker : public sMQTTBroker {
+public:
+  bool onEvent(sMQTTEvent *event) override {
+    switch (event->Type()) {
+      case NewClient_sMQTTEventType: {
+        sMQTTNewClientEvent *clientEvent = (sMQTTNewClientEvent*)event;
+        
+        // Verify Meshtastic username and password
+        if (clientEvent->Login() != mqttUser || clientEvent->Password() != mqttPass) {
+          Serial.print("Auth failed for user: ");
+          Serial.println(clientEvent->Login().c_str());
+          return false; // Reject connection
+        }
+        
+        // Print the client's IP address
+        Serial.print("Meshtastic client connected: ");
+        Serial.println(clientEvent->Client()->_client.remoteIP());
+        break;
+      }
+
+      case Public_sMQTTEventType: {
+        sMQTTPublicClientEvent *pubEvent = (sMQTTPublicClientEvent*)event;
+        Serial.print("Message published to topic: ");
+        Serial.println(pubEvent->Topic().c_str());
+        break;
+      }
+
+      case LostConnect_sMQTTEventType:
+        Serial.println("Client disconnected");
+        break;
+    }
+    return true;
+  }
+};
+
+MeshtasticBroker broker;
+
+void setup() {
+  Serial.begin(115200);
+  delay(10);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nConnected! Broker IP: " + WiFi.localIP().toString());
+
+  // Start broker on standard port 1883
+  broker.init(1883);
+  Serial.println("sMQTTBroker (v3.1.1) running on port 1883");
+}
+
+void loop() {
+  broker.update();
+}
