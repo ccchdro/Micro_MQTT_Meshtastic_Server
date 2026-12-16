@@ -8,7 +8,6 @@ extern "C" {
 #include <string>
 #include <vector>
 
-// Safely expose private members in sMQTTClient without breaking C++ standard headers
 #define private public
 #include "sMQTTBroker.h"
 #undef private
@@ -21,6 +20,8 @@ const char* password = "Your_WiFi_Password";
 const char* mqttUser = "meshdev";
 const char* mqttPass = "large4cats";
 
+unsigned long lastHeapCheck = 0;
+
 class MeshtasticBroker : public sMQTTBroker {
 public:
   bool onEvent(sMQTTEvent *event) override {
@@ -28,28 +29,31 @@ public:
       case NewClient_sMQTTEventType: {
         sMQTTNewClientEvent *clientEvent = (sMQTTNewClientEvent*)event;
         
-        // Verify Meshtastic username and password
         if (clientEvent->Login() != mqttUser || clientEvent->Password() != mqttPass) {
-          Serial.print("Auth failed for user: ");
+          Serial.print(F("Auth failed: "));
           Serial.println(clientEvent->Login().c_str());
-          return false; // Reject connection
+          return false;
         }
         
-        // Print the client's IP address
-        Serial.print("Meshtastic client connected: ");
+        // Disable Nagle's algorithm so small Meshtastic packets flush immediately
+        // instead of sitting in TCP send buffers
+        clientEvent->Client()->_client.setNoDelay(true);
+
+        Serial.print(F("Meshtastic Connected IP: "));
         Serial.println(clientEvent->Client()->_client.remoteIP());
         break;
       }
 
       case Public_sMQTTEventType: {
         sMQTTPublicClientEvent *pubEvent = (sMQTTPublicClientEvent*)event;
-        Serial.print("Message published to topic: ");
+        // Keep logging short to avoid Serial TX buffer blocking broker.update()
+        Serial.print(F("Message published to topic: "));
         Serial.println(pubEvent->Topic().c_str());
         break;
       }
 
       case LostConnect_sMQTTEventType:
-        Serial.println("Client disconnected");
+        Serial.println(F("Client disconnected"));
         break;
     }
     return true;
@@ -60,22 +64,38 @@ MeshtasticBroker broker;
 
 void setup() {
   Serial.begin(115200);
-  delay(10);
+  delay(100);
 
+  // Disable Wi-Fi sleep so incoming packets don't pile up in router/ESP buffers
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
   WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
+
+  Serial.print(F("Connecting to WiFi"));
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
-    Serial.print(".");
+    Serial.print('.');
   }
-  Serial.println("\nConnected! Broker IP: " + WiFi.localIP().toString());
+  
+  Serial.print(F("\nBroker IP: "));
+  Serial.println(WiFi.localIP());
 
-  // Start broker on standard port 1883
   broker.init(1883);
-  Serial.println("sMQTTBroker (v3.1.1) running on port 1883");
+  Serial.println(F("Broker running on port 1883"));
 }
 
 void loop() {
   broker.update();
+
+  // Check both Free Heap and Max Free Block (fragmentation indicator)
+  if (millis() - lastHeapCheck > 60000) {
+    lastHeapCheck = millis();
+    Serial.print(F("Heap: "));
+    Serial.print(ESP.getFreeHeap());
+    Serial.print(F(" B | Max Block: "));
+    Serial.print(ESP.getMaxFreeBlockSize());
+    Serial.println(F(" B"));
+  }
 }
