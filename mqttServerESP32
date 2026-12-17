@@ -2,49 +2,262 @@
 #include <string>
 #include <vector>
 
-// Safely expose private members in sMQTTClient without breaking C++ standard headers
+// Must remain AFTER standard library headers
 #define private public
+#define protected public
 #include "sMQTTBroker.h"
 #undef private
+#undef protected
 
-// --- WIFI CONFIGURATION ---
+// --- WIFI CONFIGURATION (Rotate your password if this file was shared publicly) ---
 const char* ssid = "Your_WiFi_SSID";
 const char* password = "Your_WiFi_Password";
+
+// --- OPTIONAL: STATIC IP (Recommended so nodes don't lose the broker after router reboots) ---
+// IPAddress local_IP(192, 168, 1, 200);
+// IPAddress gateway(192, 168, 1, 1);
+// IPAddress subnet(255, 255, 255, 0);
+// IPAddress primaryDNS(192, 168, 1, 1);
 
 // --- MQTT AUTHENTICATION ---
 const char* mqttUser = "meshdev";
 const char* mqttPass = "large4cats";
 
+// --- MESHTASTIC & STABILITY LIMITS (TUNED FOR ESP32 - UP TO 16 CLIENTS) ---
+const uint16_t MQTT_PORT = 1883;               // Default MQTT broker port
+const uint8_t MAX_MESH_CLIENTS = 16;           // ESP32 handles more concurrent lwIP sockets than ESP8266
+const uint32_t MIN_SAFE_HEAP = 40000;          // Reboot if free heap drops < 40 KB
+const uint32_t MIN_SAFE_BLOCK = 20000;         // Reboot if largest free block < 20 KB
+const uint32_t WIFI_DISCONNECT_MAX_MS = 60000; // Reboot if Wi-Fi stays down > 60s
+const uint32_t SETUP_WIFI_TIMEOUT_MS = 30000;  // Reboot if boot Wi-Fi fails > 30s
+const uint32_t BURST_THROTTLE_MS = 1500;       // Throttle duplicate mesh rebroadcasts within 1.5s
+const uint8_t BURST_CACHE_SIZE = 16;           // Tracks last 16 interleaved packets
+const uint8_t MAX_TRACKED_TOPICS = 64;         // Tracks up to 64 unique topics for on-demand retain purge
+
+bool logTraffic = true;
+bool mqttRunning = false;
+
+// --- REMOTE WIFI SERIAL MONITOR (TELNET PORT 23) ---
+WiFiServer telnetServer(23);
+WiFiClient telnetClient;
+
+class DualLogger : public Print {
+public:
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+    if (telnetClient && telnetClient.connected()) {
+      telnetClient.write(c);
+    }
+    return 1;
+  }
+
+  size_t write(const uint8_t *buffer, size_t size) override {
+    Serial.write(buffer, size);
+    if (telnetClient && telnetClient.connected()) {
+      telnetClient.write(buffer, size);
+    }
+    return size;
+  }
+};
+
+DualLogger Log;
+
+unsigned long lastHeapCheck = 0;
+unsigned long wifiLostTimestamp = 0;
+bool wasConnected = false;
+
+struct BurstEntry {
+  uint32_t sig;
+  unsigned long timestamp;
+};
+
 class MeshtasticBroker : public sMQTTBroker {
 public:
+  BurstEntry burstCache[BURST_CACHE_SIZE] = {};
+  uint8_t burstCacheIdx = 0;
+  std::vector<std::string> seenTopics;
+
+  void resetBurstCache() {
+    for (uint8_t i = 0; i < BURST_CACHE_SIZE; i++) {
+      burstCache[i].sig = 0;
+      burstCache[i].timestamp = 0;
+    }
+    burstCacheIdx = 0;
+  }
+
+  void trackTopic(const std::string& topic) {
+    for (const auto& t : seenTopics) {
+      if (t == topic) return;
+    }
+    if (seenTopics.size() >= MAX_TRACKED_TOPICS) {
+      seenTopics.erase(seenTopics.begin());
+    }
+    seenTopics.push_back(topic);
+  }
+
+  size_t purgeRetainedMessages() {
+    size_t count = seenTopics.size();
+    for (const auto& topic : seenTopics) {
+      // Standard MQTT spec: publishing an empty payload with retain=true deletes any stored retained message
+      publish(topic, "", 0, true);
+      update();
+      yield();
+    }
+    seenTopics.clear();
+    resetBurstCache();
+    return count;
+  }
+
+  uint32_t hashBurstSignature(const std::string& topic, const std::string& payload) {
+    uint32_t hash = 2166136261u;
+    for (char c : topic) {
+      hash ^= (uint8_t)c;
+      hash *= 16777619u;
+    }
+    for (char c : payload) {
+      hash ^= (uint8_t)c;
+      hash *= 16777619u;
+    }
+    return hash;
+  }
+
+  bool isDuplicateBurst(uint32_t sig) {
+    unsigned long now = millis();
+    for (uint8_t i = 0; i < BURST_CACHE_SIZE; i++) {
+      if (burstCache[i].sig == sig && (now - burstCache[i].timestamp < BURST_THROTTLE_MS)) {
+        return true;
+      }
+    }
+    burstCache[burstCacheIdx].sig = sig;
+    burstCache[burstCacheIdx].timestamp = now;
+    burstCacheIdx = (burstCacheIdx + 1) % BURST_CACHE_SIZE;
+    return false;
+  }
+
+  std::string getNormalizedNodeKey(const std::string& clientId) {
+    size_t bangPos = clientId.find('!');
+    if (bangPos != std::string::npos && bangPos + 9 <= clientId.length()) {
+      // Keep role prefix (e.g., "MeshtasticAndroidMqttProxy-") + "!xxxxxxxx"
+      // so a temporary "MqttProbe" does not evict an active "MqttProxy"
+      return clientId.substr(0, bangPos + 9);
+    }
+    return clientId;
+  }
+
+  uint8_t getActiveClientCount(sMQTTClient* ignoreA = nullptr, sMQTTClient* ignoreB = nullptr) {
+    uint8_t active = 0;
+    for (auto* c : clients) {
+      if (c && c != ignoreA && c != ignoreB && c->_client.connected()) {
+        active++;
+      }
+    }
+    return active;
+  }
+
+  sMQTTClient* evictDuplicateClient(sMQTTClient* newClient) {
+    std::string newKey = getNormalizedNodeKey(newClient->getClientId());
+    if (newKey.empty()) return nullptr;
+
+    for (auto* c : clients) {
+      if (c && c != newClient && getNormalizedNodeKey(c->getClientId()) == newKey) {
+        if (c->_client.connected()) {
+          Log.print(F("Evicting stale session for node: "));
+          Log.println(c->getClientId().c_str());
+          c->_client.stop();
+          return c;
+        }
+      }
+    }
+    return nullptr;
+  }
+
   bool onEvent(sMQTTEvent *event) override {
     switch (event->Type()) {
       case NewClient_sMQTTEventType: {
+        if (!mqttRunning) return false;
+
         sMQTTNewClientEvent *clientEvent = (sMQTTNewClientEvent*)event;
-        
-        // Verify Meshtastic username and password
+        sMQTTClient* incoming = clientEvent->Client();
+
+        if (!incoming) return false;
+
         if (clientEvent->Login() != mqttUser || clientEvent->Password() != mqttPass) {
-          Serial.print("Auth failed for user: ");
-          Serial.println(clientEvent->Login().c_str());
-          return false; // Reject connection
+          Log.print(F("Auth failed: "));
+          Log.println(clientEvent->Login().c_str());
+          return false;
         }
-        
-        // Print the client's IP address
-        Serial.print("Meshtastic client connected: ");
-        Serial.println(clientEvent->Client()->_client.remoteIP());
+
+        sMQTTClient* evicted = evictDuplicateClient(incoming);
+
+        // Exclude both the evicted socket and incoming socket to get exact existing count
+        uint8_t existingActive = getActiveClientCount(evicted, incoming);
+        if (existingActive >= MAX_MESH_CLIENTS) {
+          Log.print(F("Max clients reached ("));
+          Log.print(existingActive);
+          Log.println(F("). Rejecting connection."));
+          return false;
+        }
+
+        incoming->_client.setNoDelay(true);
+        incoming->_client.setTimeout(10); // ESP32 WiFiClient::setTimeout() expects SECONDS (unlike ESP8266 ms)
+
+        Log.print(F("Node connected ["));
+        Log.print(incoming->getClientId().c_str());
+        Log.print(F("] IP: "));
+        Log.print(incoming->_client.remoteIP());
+        Log.print(F(" | Active: "));
+        Log.print(existingActive + 1);
+        Log.print(F("/"));
+        Log.println(MAX_MESH_CLIENTS);
         break;
       }
 
       case Public_sMQTTEventType: {
+        if (!mqttRunning) return false;
+
         sMQTTPublicClientEvent *pubEvent = (sMQTTPublicClientEvent*)event;
-        Serial.print("Message published to topic: ");
-        Serial.println(pubEvent->Topic().c_str());
+        const std::string& topic = pubEvent->Topic();
+        const std::string& payload = pubEvent->Payload();
+
+        // Ignore our own empty retain-purge packets
+        if (payload.empty()) {
+          return true;
+        }
+
+        // Drop high-overhead /map, /json/, and /stat/ packets to keep broker lean
+        if (topic.find("/map") != std::string::npos ||
+            topic.find("/json/") != std::string::npos ||
+            topic.find("/stat/") != std::string::npos) {
+          return false;
+        }
+
+        // Record active topic so Telnet 'p' command can purge any retained data on demand
+        trackTopic(topic);
+
+        // Drop interleaved duplicate mesh rebroadcasts
+        uint32_t burstSig = hashBurstSignature(topic, payload);
+        if (isDuplicateBurst(burstSig)) {
+          return false;
+        }
+
+        if (logTraffic) {
+          Log.print(F("Topic: "));
+          Log.print(topic.c_str());
+          Log.print(F(" ("));
+          Log.print(payload.size());
+          Log.println(F(" B)"));
+        }
         break;
       }
 
-      case LostConnect_sMQTTEventType:
-        Serial.println("Client disconnected");
+      case LostConnect_sMQTTEventType: {
+        uint8_t currentActive = getActiveClientCount();
+        Log.print(F("Node disconnected. Active: "));
+        Log.print(currentActive);
+        Log.print(F("/"));
+        Log.println(MAX_MESH_CLIENTS);
         break;
+      }
     }
     return true;
   }
@@ -52,24 +265,253 @@ public:
 
 MeshtasticBroker broker;
 
+// --- MQTT BROKER START / STOP FUNCTIONS ---
+void startMqttServer() {
+  if (mqttRunning) {
+    Log.println(F("MQTT Broker is already RUNNING."));
+    return;
+  }
+  broker.resetBurstCache();
+  broker.init(MQTT_PORT);
+  mqttRunning = true;
+  Log.print(F("MQTT Broker STARTED on port "));
+  Log.println(MQTT_PORT);
+}
+
+void stopMqttServer() {
+  if (!mqttRunning) {
+    Log.println(F("MQTT Broker is already STOPPED."));
+    return;
+  }
+
+  // Flip state first so LostConnect callbacks know broker is shutting down
+  mqttRunning = false;
+
+  // Disconnect all active client sockets cleanly
+  for (auto* c : broker.clients) {
+    if (c && c->_client.connected()) {
+      c->_client.stop();
+    }
+  }
+  // Run one update cycle so sMQTTBroker frees disconnected client records & topic maps
+  broker.update();
+
+  // Close & free the dynamically allocated WiFiServer* pointer created by broker.init()
+  if (broker._server != nullptr) {
+    broker._server->close();
+    delete broker._server;
+    broker._server = nullptr;
+  }
+
+  Log.println(F("MQTT Broker STOPPED (all clients disconnected, port 1883 closed)."));
+}
+
+void printTelnetBanner() {
+  if (!telnetClient || !telnetClient.connected()) return;
+  telnetClient.println(F("=== Meshtastic ESP32 Broker Remote Monitor (16-Client Edition) ==="));
+  telnetClient.print(F("MQTT Status: "));
+  telnetClient.print(mqttRunning ? F("RUNNING") : F("STOPPED"));
+  telnetClient.print(F(" | Active Nodes: "));
+  telnetClient.print(broker.getActiveClientCount());
+  telnetClient.print(F("/"));
+  telnetClient.print(MAX_MESH_CLIENTS);
+  telnetClient.print(F(" | Free Heap: "));
+  telnetClient.print(ESP.getFreeHeap());
+  telnetClient.println(F(" B"));
+  telnetClient.println(F("Commands: 's' = status | 'm' = start/stop | 'p' = purge retain | 't' = traffic | 'c' = clear | 'r' = reboot"));
+}
+
+void clearTelnetScreen() {
+  if (!telnetClient || !telnetClient.connected()) return;
+  // ANSI escape sequences: clear scrollback (\033[3J), clear screen (\033[2J), cursor home (\033[H)
+  telnetClient.print(F("\033[3J\033[2J\033[H"));
+  printTelnetBanner();
+}
+
+void handleTelnet() {
+  if (telnetServer.hasClient()) {
+    if (telnetClient && telnetClient.connected()) {
+      telnetClient.stop();
+    }
+    telnetClient = telnetServer.available();
+    telnetClient.setNoDelay(true);
+    telnetClient.setTimeout(1); // 1 second timeout on ESP32
+    printTelnetBanner();
+  }
+
+  if (telnetClient && telnetClient.connected() && telnetClient.available()) {
+    int rawByte = telnetClient.read();
+    if (rawByte < 0) return;
+
+    // Ignore Telnet IAC negotiation sequences (0xFF followed by command + option bytes)
+    if ((uint8_t)rawByte == 0xFF) {
+      delay(5);
+      if (telnetClient.available()) telnetClient.read();
+      if (telnetClient.available()) telnetClient.read();
+      return;
+    }
+
+    char cmd = (char)rawByte;
+    // Ignore CR/LF characters sent by Telnet clients after pressing Enter
+    if (cmd == '\r' || cmd == '\n') return;
+
+    if (cmd == 'r' || cmd == 'R') {
+      telnetClient.println(F("Rebooting ESP32..."));
+      delay(200);
+      ESP.restart();
+    } else if (cmd == 'm' || cmd == 'M') {
+      if (mqttRunning) {
+        stopMqttServer();
+      } else {
+        startMqttServer();
+      }
+    } else if (cmd == 'p' || cmd == 'P') {
+      if (!mqttRunning) {
+        telnetClient.println(F("Start MQTT broker first ('m') before purging retained topics."));
+      } else {
+        uint32_t heapBefore = ESP.getFreeHeap();
+        size_t purged = broker.purgeRetainedMessages();
+        broker.update();
+        uint32_t heapAfter = ESP.getFreeHeap();
+        telnetClient.print(F("Purged retained messages across "));
+        telnetClient.print(purged);
+        telnetClient.print(F(" topics | Heap: "));
+        telnetClient.print(heapBefore);
+        telnetClient.print(F(" B -> "));
+        telnetClient.print(heapAfter);
+        telnetClient.println(F(" B"));
+      }
+    } else if (cmd == 'c' || cmd == 'C') {
+      clearTelnetScreen();
+    } else if (cmd == 't' || cmd == 'T') {
+      logTraffic = !logTraffic;
+      telnetClient.print(F("Live traffic logging: "));
+      telnetClient.println(logTraffic ? F("ON") : F("OFF (Quiet Mode)"));
+    } else if (cmd == 's' || cmd == 'S') {
+      telnetClient.print(F("MQTT: "));
+      telnetClient.print(mqttRunning ? F("RUNNING") : F("STOPPED"));
+      telnetClient.print(F(" | Uptime: "));
+      telnetClient.print(millis() / 1000);
+      telnetClient.print(F("s | Nodes: "));
+      telnetClient.print(broker.getActiveClientCount());
+      telnetClient.print(F("/"));
+      telnetClient.print(MAX_MESH_CLIENTS);
+      telnetClient.print(F(" | Heap: "));
+      telnetClient.print(ESP.getFreeHeap());
+      telnetClient.print(F(" B | Max Block: "));
+      telnetClient.println(ESP.getMaxAllocHeap());
+
+      for (auto* c : broker.clients) {
+        if (c && c->_client.connected()) {
+          telnetClient.print(F("  -> ID: "));
+          telnetClient.print(c->getClientId().c_str());
+          telnetClient.print(F(" | IP: "));
+          telnetClient.println(c->_client.remoteIP());
+        }
+      }
+    }
+  }
+}
+
+void connectWiFi() {
+  WiFi.setSleep(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+
+  // Uncomment if using Static IP above:
+  // WiFi.config(local_IP, gateway, subnet, primaryDNS);
+
+  WiFi.begin(ssid, password);
+
+  Serial.print(F("Connecting to WiFi"));
+  unsigned long startAttempt = millis();
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+    Serial.print('.');
+
+    if (millis() - startAttempt > SETUP_WIFI_TIMEOUT_MS) {
+      Serial.println(F("\nWiFi timeout at boot. Restarting..."));
+      ESP.restart();
+    }
+  }
+
+  wasConnected = true;
+  Serial.print(F("\nBroker IP: "));
+  Serial.println(WiFi.localIP());
+}
+
 void setup() {
   Serial.begin(115200);
-  delay(10);
+  delay(100);
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println("\nConnected! Broker IP: " + WiFi.localIP().toString());
+  broker.seenTopics.reserve(MAX_TRACKED_TOPICS);
 
-  // Start broker on standard port 1883
-  broker.init(1883);
-  Serial.println("sMQTTBroker (v3.1.1) running on port 1883");
+  connectWiFi();
+
+  startMqttServer();
+  telnetServer.begin();
+  telnetServer.setNoDelay(true);
+
+  Log.println(F("Remote Serial Monitor ready on Telnet port 23"));
 }
 
 void loop() {
-  broker.update();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wasConnected) {
+      Log.print(F("WiFi restored. IP: "));
+      Log.println(WiFi.localIP());
+      wasConnected = true;
+      wifiLostTimestamp = 0;
+    }
+
+    handleTelnet();
+
+    // Drain up to 8 queued packets per loop pass
+    if (mqttRunning) {
+      for (uint8_t i = 0; i < 8; i++) {
+        broker.update();
+        yield();
+      }
+    }
+
+  } else {
+    if (wasConnected || wifiLostTimestamp == 0) {
+      Serial.println(F("WiFi dropped! Waiting for auto-reconnect..."));
+      wasConnected = false;
+      wifiLostTimestamp = millis();
+    }
+
+    if (millis() - wifiLostTimestamp > WIFI_DISCONNECT_MAX_MS) {
+      Serial.println(F("WiFi lost >60s. Restarting ESP32..."));
+      ESP.restart();
+    }
+  }
+
+  // Health & heap fragmentation check every 30 seconds
+  if (millis() - lastHeapCheck > 30000) {
+    lastHeapCheck = millis();
+    uint32_t freeHeap = ESP.getFreeHeap();
+    uint32_t maxBlock = ESP.getMaxAllocHeap();
+
+    Log.print(F("MQTT: "));
+    Log.print(mqttRunning ? F("ON") : F("OFF"));
+    Log.print(F(" | Active Nodes: "));
+    Log.print(broker.getActiveClientCount());
+    Log.print(F("/"));
+    Log.print(MAX_MESH_CLIENTS);
+    Log.print(F(" | Heap: "));
+    Log.print(freeHeap);
+    Log.print(F(" B | Max Block: "));
+    Log.println(maxBlock);
+
+    if (freeHeap < MIN_SAFE_HEAP || maxBlock < MIN_SAFE_BLOCK) {
+      Log.println(F("Heap fragmented/low. Restarting to clear RAM..."));
+      ESP.restart();
+    }
+  }
+
+  yield();
 }
