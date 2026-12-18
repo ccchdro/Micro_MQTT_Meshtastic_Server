@@ -5,6 +5,7 @@ extern "C" {
 }
 
 #include <ESP8266WiFi.h>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -32,15 +33,23 @@ const char* mqttPass = "large4cats";
 // --- MESHTASTIC & STABILITY LIMITS (TUNED FOR 10 CLIENTS) ---
 const uint16_t MQTT_PORT = 1883;               // Default MQTT broker port
 const uint8_t MAX_MESH_CLIENTS = 10;           // Max active MQTT TCP sockets
-const uint32_t MIN_SAFE_HEAP = 10000;          // Reboot if free heap drops < 10 KB
-const uint32_t MIN_SAFE_BLOCK = 4500;          // Reboot if largest free block < 4.5 KB
+const uint32_t AUTO_PURGE_HEAP = 16000;        // Auto-purge retained messages if free heap < 16 KB
+const uint32_t AUTO_PURGE_BLOCK = 7000;        // Auto-purge retained messages if max free block < 7 KB
+const uint32_t MIN_SAFE_HEAP = 10000;          // Reboot if free heap still drops < 10 KB
+const uint32_t MIN_SAFE_BLOCK = 4500;          // Reboot if largest free block still < 4.5 KB
 const uint32_t WIFI_DISCONNECT_MAX_MS = 60000; // Reboot if Wi-Fi stays down > 60s
 const uint32_t SETUP_WIFI_TIMEOUT_MS = 30000;  // Reboot if boot Wi-Fi fails > 30s
-const uint32_t BURST_THROTTLE_MS = 1500;       // Throttle duplicate mesh rebroadcasts within 1.5s
-const uint8_t BURST_CACHE_SIZE = 8;            // Tracks last 8 interleaved packets
-const uint8_t MAX_TRACKED_TOPICS = 32;         // Tracks up to 32 unique topics for on-demand retain purge
+const uint32_t BURST_THROTTLE_MS = 10000;      // Throttle duplicate mesh rebroadcasts within 10s
+const uint8_t BURST_CACHE_SIZE = 16;           // Tracks last 16 interleaved packets
+const uint8_t MAX_TRACKED_TOPICS = 48;         // Tracks up to 48 unique topics for auto/manual retain purge
+
+// --- PER-GATEWAY RATE LIMITER (TOKEN BUCKET) ---
+const uint8_t GATEWAY_CACHE_SIZE = 16;         // Tracks up to 16 active gateways in fixed RAM
+const uint8_t GATEWAY_BURST_TOKENS = 1;        // Strict 1-packet bucket (no multi-packet bursts)
+const uint32_t GATEWAY_REFILL_MS = 2000;       // Refill 1 token every 2s (max 1 packet per 2s per gateway)
 
 bool logTraffic = true;
+bool rateLimitEnabled = true;
 bool mqttRunning = false;
 
 // --- REMOTE WIFI SERIAL MONITOR (TELNET PORT 23) ---
@@ -77,18 +86,47 @@ struct BurstEntry {
   unsigned long timestamp;
 };
 
+struct GatewayRateEntry {
+  uint32_t gatewayHash;
+  char gatewayId[12];          // Stores "!xxxxxxxx" in fixed RAM for zero-heap status breakdown
+  uint8_t tokens;
+  uint32_t droppedCount;
+  unsigned long lastRefill;
+  unsigned long lastSeen;
+};
+
 class MeshtasticBroker : public sMQTTBroker {
 public:
   BurstEntry burstCache[BURST_CACHE_SIZE] = {};
   uint8_t burstCacheIdx = 0;
+
+  GatewayRateEntry rateTable[GATEWAY_CACHE_SIZE] = {};
+  uint32_t droppedRateLimitCount = 0;
+  uint32_t droppedDuplicateCount = 0;
+
   std::vector<std::string> seenTopics;
 
-  void resetBurstCache() {
+  void resetRateTable() {
+    for (uint8_t i = 0; i < GATEWAY_CACHE_SIZE; i++) {
+      rateTable[i].gatewayHash = 0;
+      rateTable[i].gatewayId[0] = '\0';
+      rateTable[i].tokens = 0;
+      rateTable[i].droppedCount = 0;
+      rateTable[i].lastRefill = 0;
+      rateTable[i].lastSeen = 0;
+    }
+  }
+
+  void resetCaches() {
     for (uint8_t i = 0; i < BURST_CACHE_SIZE; i++) {
       burstCache[i].sig = 0;
       burstCache[i].timestamp = 0;
     }
     burstCacheIdx = 0;
+
+    resetRateTable();
+    droppedRateLimitCount = 0;
+    droppedDuplicateCount = 0;
   }
 
   void trackTopic(const std::string& topic) {
@@ -96,7 +134,10 @@ public:
       if (t == topic) return;
     }
     if (seenTopics.size() >= MAX_TRACKED_TOPICS) {
+      // Purge the oldest topic's retained payload before evicting it from tracking
+      const std::string oldest = seenTopics.front();
       seenTopics.erase(seenTopics.begin());
+      publish(oldest, "", 0, true);
     }
     seenTopics.push_back(topic);
   }
@@ -110,14 +151,103 @@ public:
       yield();
     }
     seenTopics.clear();
-    resetBurstCache();
+    resetCaches();
     return count;
+  }
+
+  uint32_t hashGatewayId(const std::string& topic, size_t& outStartIdx) {
+    // Extract trailing "/!xxxxxxxx" gateway identifier from Meshtastic topic
+    size_t lastSlash = topic.find_last_of('/');
+    if (lastSlash == std::string::npos || lastSlash + 2 >= topic.size() || topic[lastSlash + 1] != '!') {
+      outStartIdx = std::string::npos;
+      return 0; // Non-gateway or downlink topic: bypass per-gateway throttle
+    }
+
+    outStartIdx = lastSlash + 1;
+    uint32_t hash = 2166136261u;
+    for (size_t i = outStartIdx; i < topic.size(); i++) {
+      hash ^= (uint8_t)topic[i];
+      hash *= 16777619u;
+    }
+    return (hash == 0) ? 1 : hash;
+  }
+
+  bool isGatewayRateLimited(const std::string& topic) {
+    if (!rateLimitEnabled) return false;
+
+    size_t gwStart = std::string::npos;
+    uint32_t gwHash = hashGatewayId(topic, gwStart);
+    if (gwHash == 0 || gwStart == std::string::npos) return false;
+
+    unsigned long now = millis();
+    int8_t matchIdx = -1;
+    int8_t emptyIdx = -1;
+    int8_t oldestIdx = 0;
+
+    for (uint8_t i = 0; i < GATEWAY_CACHE_SIZE; i++) {
+      if (rateTable[i].gatewayHash == gwHash) {
+        matchIdx = i;
+        break;
+      }
+      if (rateTable[i].gatewayHash == 0 && emptyIdx == -1) {
+        emptyIdx = i;
+      }
+      if ((unsigned long)(now - rateTable[i].lastSeen) > (unsigned long)(now - rateTable[oldestIdx].lastSeen)) {
+        oldestIdx = i;
+      }
+    }
+
+    if (matchIdx == -1) {
+      uint8_t target = (emptyIdx != -1) ? (uint8_t)emptyIdx : (uint8_t)oldestIdx;
+      rateTable[target].gatewayHash = gwHash;
+
+      size_t idLen = topic.size() - gwStart;
+      if (idLen >= sizeof(rateTable[target].gatewayId)) {
+        idLen = sizeof(rateTable[target].gatewayId) - 1;
+      }
+      std::memcpy(rateTable[target].gatewayId, topic.data() + gwStart, idLen);
+      rateTable[target].gatewayId[idLen] = '\0';
+
+      rateTable[target].tokens = GATEWAY_BURST_TOKENS - 1; // Consume 1 token for current packet
+      rateTable[target].droppedCount = 0;
+      rateTable[target].lastRefill = now;
+      rateTable[target].lastSeen = now;
+      return false;
+    }
+
+    GatewayRateEntry& entry = rateTable[matchIdx];
+    entry.lastSeen = now;
+
+    // Refill tokens based on elapsed time (rollover-safe subtraction)
+    unsigned long elapsed = now - entry.lastRefill;
+    if (elapsed >= GATEWAY_REFILL_MS) {
+      uint32_t newTokens = elapsed / GATEWAY_REFILL_MS;
+      uint32_t totalTokens = (uint32_t)entry.tokens + newTokens;
+      entry.tokens = (totalTokens > GATEWAY_BURST_TOKENS) ? GATEWAY_BURST_TOKENS : (uint8_t)totalTokens;
+      entry.lastRefill += newTokens * GATEWAY_REFILL_MS;
+    }
+
+    if (entry.tokens > 0) {
+      entry.tokens--;
+      return false;
+    }
+
+    entry.droppedCount++;
+    droppedRateLimitCount++;
+    return true;
   }
 
   uint32_t hashBurstSignature(const std::string& topic, const std::string& payload) {
     uint32_t hash = 2166136261u;
-    for (char c : topic) {
-      hash ^= (uint8_t)c;
+
+    // Strip the trailing "/!gatewayId" so identical packets heard by different gateways match
+    size_t lastSlash = topic.find_last_of('/');
+    size_t topicLimit = (lastSlash != std::string::npos && lastSlash + 1 < topic.size() && topic[lastSlash + 1] == '!')
+                          ? lastSlash
+                          : topic.size();
+
+    for (size_t i = 0; i < topicLimit; i++) {
+      hash ^= (uint8_t)topic[i];
       hash *= 16777619u;
     }
     for (char c : payload) {
@@ -130,7 +260,8 @@ public:
   bool isDuplicateBurst(uint32_t sig) {
     unsigned long now = millis();
     for (uint8_t i = 0; i < BURST_CACHE_SIZE; i++) {
-      if (burstCache[i].sig == sig && (now - burstCache[i].timestamp < BURST_THROTTLE_MS)) {
+      if (burstCache[i].sig == sig && (unsigned long)(now - burstCache[i].timestamp) < BURST_THROTTLE_MS) {
+        droppedDuplicateCount++;
         return true;
       }
     }
@@ -198,6 +329,7 @@ public:
 
         // Exclude both the evicted socket and incoming socket to get exact existing count
         uint8_t existingActive = getActiveClientCount(evicted, incoming);
+
         if (existingActive >= MAX_MESH_CLIENTS) {
           Log.print(F("Max clients reached ("));
           Log.print(existingActive);
@@ -224,29 +356,27 @@ public:
         if (!mqttRunning) return false;
 
         sMQTTPublicClientEvent *pubEvent = (sMQTTPublicClientEvent*)event;
-        const std::string& topic = pubEvent->Topic();
-        const std::string& payload = pubEvent->Payload();
+        std::string topic = pubEvent->Topic();
+        std::string payload = pubEvent->Payload();
 
-        // Ignore our own empty retain-purge packets
-        if (payload.empty()) {
+        // Allow empty packets (our own retain-purge packets)
+        if (topic.empty() || payload.empty()) {
           return true;
         }
 
-        // Drop high-overhead /map, /json/, and /stat/ packets to protect ESP8266 RAM
-        if (topic.find("/map") != std::string::npos ||
-            topic.find("/json/") != std::string::npos ||
-            topic.find("/stat/") != std::string::npos) {
+        // Throttle chatty gateways exceeding token bucket allowance
+        if (isGatewayRateLimited(topic)) {
           return false;
         }
 
-        // Record active topic so Telnet 'p' command can purge any retained data on demand
-        trackTopic(topic);
-
-        // Drop interleaved duplicate mesh rebroadcasts
+        // Drop interleaved duplicate mesh rebroadcasts across gateways before tracking topic
         uint32_t burstSig = hashBurstSignature(topic, payload);
         if (isDuplicateBurst(burstSig)) {
           return false;
         }
+
+        // Record active topic so auto-purge & Telnet 'p' command can clear retained data
+        trackTopic(topic);
 
         if (logTraffic) {
           Log.print(F("Topic: "));
@@ -279,7 +409,7 @@ void startMqttServer() {
     Log.println(F("MQTT Broker is already RUNNING."));
     return;
   }
-  broker.resetBurstCache();
+  broker.resetCaches();
   broker.init(MQTT_PORT);
   mqttRunning = true;
   Log.print(F("MQTT Broker STARTED on port "));
@@ -319,6 +449,8 @@ void printTelnetBanner() {
   telnetClient.println(F("=== Meshtastic ESP8266 Broker Remote Monitor (10-Client Edition) ==="));
   telnetClient.print(F("MQTT Status: "));
   telnetClient.print(mqttRunning ? F("RUNNING") : F("STOPPED"));
+  telnetClient.print(F(" | Rate Limit: "));
+  telnetClient.print(rateLimitEnabled ? F("ON") : F("OFF"));
   telnetClient.print(F(" | Active Nodes: "));
   telnetClient.print(broker.getActiveClientCount());
   telnetClient.print(F("/"));
@@ -326,14 +458,61 @@ void printTelnetBanner() {
   telnetClient.print(F(" | Free Heap: "));
   telnetClient.print(ESP.getFreeHeap());
   telnetClient.println(F(" B"));
-  telnetClient.println(F("Commands: 's' = status | 'm' = start/stop | 'p' = purge retain | 't' = traffic | 'c' = clear | 'r' = reboot"));
+  telnetClient.println(F("Commands: 's' = status | 'm' = start/stop | 'l' = rate limit | 'z' = reset stats | 'p' = purge retain | 't' = traffic | 'c' = clear | 'r' = reboot"));
 }
 
 void clearTelnetScreen() {
   if (!telnetClient || !telnetClient.connected()) return;
-  // ANSI escape sequences: clear scrollback ([3J), clear screen ([2J), cursor home ([H)
+  // ANSI escape sequences: clear scrollback ([3J), clear screen ([2J), cursor home ([H)
   telnetClient.print(F("\033[3J\033[2J\033[H"));
   printTelnetBanner();
+}
+
+void printGatewayThrottleBreakdown() {
+  if (!telnetClient || !telnetClient.connected()) return;
+
+  // Build sorted index list of tracked gateways ordered by highest droppedCount
+  uint8_t order[GATEWAY_CACHE_SIZE];
+  uint8_t count = 0;
+
+  for (uint8_t i = 0; i < GATEWAY_CACHE_SIZE; i++) {
+    if (broker.rateTable[i].gatewayHash != 0) {
+      order[count++] = i;
+    }
+  }
+
+  if (count == 0) {
+    telnetClient.println(F("Gateway Rate Table: (no gateway traffic recorded yet)"));
+    return;
+  }
+
+  for (uint8_t i = 0; i < count; i++) {
+    for (uint8_t j = i + 1; j < count; j++) {
+      if (broker.rateTable[order[j]].droppedCount > broker.rateTable[order[i]].droppedCount) {
+        uint8_t tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+      }
+    }
+  }
+
+  unsigned long now = millis();
+  telnetClient.println(F("Gateway Rate Breakdown (sorted by drops):"));
+  for (uint8_t i = 0; i < count; i++) {
+    const GatewayRateEntry& entry = broker.rateTable[order[i]];
+    unsigned long ageSec = (now - entry.lastSeen) / 1000;
+    telnetClient.print(F("  * "));
+    telnetClient.print(entry.gatewayId);
+    telnetClient.print(F(" | Dropped: "));
+    telnetClient.print(entry.droppedCount);
+    telnetClient.print(F(" | Tokens: "));
+    telnetClient.print(entry.tokens);
+    telnetClient.print(F("/"));
+    telnetClient.print(GATEWAY_BURST_TOKENS);
+    telnetClient.print(F(" | Last seen: "));
+    telnetClient.print(ageSec);
+    telnetClient.println(F("s ago"));
+  }
 }
 
 void handleTelnet() {
@@ -353,7 +532,10 @@ void handleTelnet() {
 
     // Ignore Telnet IAC negotiation sequences (0xFF followed by command + option bytes)
     if ((uint8_t)rawByte == 0xFF) {
-      delay(5);
+      unsigned long iacWaitStart = millis();
+      while (telnetClient.available() < 2 && (millis() - iacWaitStart < 10)) {
+        yield();
+      }
       if (telnetClient.available()) telnetClient.read();
       if (telnetClient.available()) telnetClient.read();
       return;
@@ -373,6 +555,16 @@ void handleTelnet() {
       } else {
         startMqttServer();
       }
+    } else if (cmd == 'l' || cmd == 'L') {
+      rateLimitEnabled = !rateLimitEnabled;
+      if (rateLimitEnabled) {
+        broker.resetRateTable(); // Start with fresh token buckets when re-enabled
+      }
+      telnetClient.print(F("Per-gateway rate limiting: "));
+      telnetClient.println(rateLimitEnabled ? F("ON") : F("OFF"));
+    } else if (cmd == 'z' || cmd == 'Z') {
+      broker.resetCaches();
+      telnetClient.println(F("Rate limiter & duplicate drop counters reset to 0."));
     } else if (cmd == 'p' || cmd == 'P') {
       if (!mqttRunning) {
         telnetClient.println(F("Start MQTT broker first ('m') before purging retained topics."));
@@ -404,7 +596,15 @@ void handleTelnet() {
       telnetClient.print(broker.getActiveClientCount());
       telnetClient.print(F("/"));
       telnetClient.print(MAX_MESH_CLIENTS);
-      telnetClient.print(F(" | Heap: "));
+      telnetClient.print(F(" | Tracked Topics: "));
+      telnetClient.print(broker.seenTopics.size());
+      telnetClient.print(F(" | Rate Limit: "));
+      telnetClient.print(rateLimitEnabled ? F("ON") : F("OFF"));
+      telnetClient.print(F(" (Throttled: "));
+      telnetClient.print(broker.droppedRateLimitCount);
+      telnetClient.print(F(" | Dupes: "));
+      telnetClient.print(broker.droppedDuplicateCount);
+      telnetClient.print(F(") | Heap: "));
       telnetClient.print(ESP.getFreeHeap());
       telnetClient.print(F(" B | Max Block: "));
       telnetClient.println(ESP.getMaxFreeBlockSize());
@@ -417,6 +617,8 @@ void handleTelnet() {
           telnetClient.println(c->_client.remoteIP());
         }
       }
+
+      printGatewayThrottleBreakdown();
     }
   }
 }
@@ -510,11 +712,29 @@ void loop() {
     Log.print(broker.getActiveClientCount());
     Log.print(F("/"));
     Log.print(MAX_MESH_CLIENTS);
+    Log.print(F(" | Throttled: "));
+    Log.print(broker.droppedRateLimitCount);
     Log.print(F(" | Heap: "));
     Log.print(freeHeap);
     Log.print(F(" B | Max Block: "));
     Log.println(maxBlock);
 
+    // Step 1: Auto-purge retained messages if heap or block size hits warning threshold
+    if (mqttRunning && !broker.seenTopics.empty() &&
+        (freeHeap < AUTO_PURGE_HEAP || maxBlock < AUTO_PURGE_BLOCK)) {
+      size_t purged = broker.purgeRetainedMessages();
+      broker.update();
+      freeHeap = ESP.getFreeHeap();
+      maxBlock = ESP.getMaxFreeBlockSize();
+      Log.print(F("Auto-purged "));
+      Log.print(purged);
+      Log.print(F(" retained topics -> Heap: "));
+      Log.print(freeHeap);
+      Log.print(F(" B | Max Block: "));
+      Log.println(maxBlock);
+    }
+
+    // Step 2: Reboot only if RAM remains critically low or fragmented after purging
     if (freeHeap < MIN_SAFE_HEAP || maxBlock < MIN_SAFE_BLOCK) {
       Log.println(F("Heap fragmented/low. Restarting to clear RAM..."));
       ESP.restart();
