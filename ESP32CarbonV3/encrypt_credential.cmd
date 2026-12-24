@@ -6,7 +6,7 @@ echo  AES-128 credential encryptor (ESP32CarbonV3)
 echo  Key: MeshtasticAES16!  (must match AES_KEY in ESP32CarbonV3.ino)
 echo ============================================
 echo.
-echo Fields in ESP8266.ino:
+echo Fields in ESP32CarbonV3.ino:
 echo   ENC_WIFI_SSID      - WiFi SSID
 echo   ENC_WIFI_PASSWORD  - WiFi password
 echo   ENC_MQTT_USER      - MQTT username
