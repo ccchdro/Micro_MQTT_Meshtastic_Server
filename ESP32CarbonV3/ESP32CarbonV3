@@ -41,8 +41,8 @@ void triggerLedPacketFlash() {
 }
 
 // --- WIFI CONFIGURATION (Rotate password if shared publicly) ---
-const char* WIFI_SSID = "wnet";
-const char* WIFI_PASSWORD = "95842165";
+const char* ssid = "Your_WiFi_SSID";
+const char* password = "Your_WiFi_Password";
 
 // --- OPTIONAL: STATIC IP (Recommended so nodes don't lose the broker after router reboots) ---
 // IPAddress local_IP(192, 168, 1, 200);
